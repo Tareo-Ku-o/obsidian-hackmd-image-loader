@@ -1,11 +1,53 @@
-# HackMD Image Loader v0.1.0
+# HackMD Image Loader
 
-安裝：將整個 hackmd-image-loader 資料夾放到 Vault/.obsidian/plugins/，重新啟動 Obsidian，在 Community plugins 啟用 HackMD Image Loader。
+An Obsidian plugin that loads HackMD images with API Key authentication, local caching, and fallback support without modifying the original Markdown files.
 
-保留 `![image](https://hackmd.io/_uploads/S1Va_zVjA.png)` 原樣。線上圖片失敗時優先搜尋 attachments/S1Va_zVjA.png，其次搜尋整個 Vault（同名檔案必須唯一）。只改畫面，不寫入 Markdown。
+支援 HackMD 圖片載入、API Key 驗證、自動下載、本地圖片快取及 Fallback 機制的 Obsidian 插件。
 
-設定可更改圖片資料夾，預設 attachments。可選擇自動快取公開圖片（預設關閉）。命令面板可執行 Download HackMD images in all notes 批次下載公開圖片，不覆蓋現有檔案。自動下載僅支援常見點陣格式，單張限制 30 MiB（接收後檢查）。SVG 可使用已有本地檔案，但不自動下載。
+此插件主要用於 HackMD 與 Obsidian 共用同一個 Git Repository 的使用情境，解決 HackMD 圖片在 Obsidian 中無法顯示的問題。
 
-目前不含 HackMD 登入、Cookie 或私人圖片下載。私人圖片請先從已登入的瀏覽器下載到 Vault，保留原檔名。Reading View 和 Live Preview 使用 DOM 監控，尚未在實際 Obsidian 測試。另開視窗不保證支援。若新增本地圖片後未立即顯示，重新開啟筆記。
+所有圖片處理皆在 Rendering Stage 執行，不會修改任何 Markdown 原始檔案。
 
-Git：若不想同步圖片，可自行將 attachments/ 加入 .gitignore（已追蹤檔案不受 ignore 影響）。不要將私人圖片推送至公開 repo。插件不會修改 Git 設定。
+## Features
+
+- 支援 HackMD API Key Authentication。
+- 優先載入 HackMD 線上圖片。
+- 線上圖片載入失敗時，自動搜尋本地圖片。
+- 本地圖片不存在時，自動使用 API Key Fetch 圖片。
+- 自動將圖片儲存至指定的 Attachments 資料夾。
+- 支援離線圖片閱讀。
+- 支援批次下載 Vault 內的 HackMD 圖片。
+- 避免重複下載及覆蓋既有圖片。
+- 支援自訂圖片儲存路徑。
+- 不修改 Markdown 原始內容。
+- 相容 HackMD 與 Obsidian 共用 Git Repository 的架構。
+- 支援透過 BRAT 安裝及更新。
+- 設計支援 Desktop、iOS 和 Android。
+
+## System Architecture
+
+```mermaid
+flowchart TD
+    Git[Git Repository]
+
+    Git <--> HackMD[HackMD]
+    Git <--> Desktop[Obsidian Desktop]
+    Git <--> Mobile[Obsidian Mobile]
+
+    Desktop --> Plugin[HackMD Image Loader]
+    Mobile --> Plugin
+
+    Plugin --> Remote[HackMD Image Server]
+    Plugin --> Local[Local Attachments]
+
+    API[HackMD API Key] --> Plugin
+
+    Plugin --> Renderer[Obsidian Renderer]
+
+    Remote -->|Remote Image| Plugin
+    Local -->|Local Image| Plugin
+```
+
+HackMD 與 Obsidian 共用相同的 Git Repository 及 Markdown 原始檔案。
+
+HackMD 使用原始圖片 URL 顯示圖片。
