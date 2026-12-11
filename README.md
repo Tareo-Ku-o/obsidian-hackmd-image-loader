@@ -1,4 +1,4 @@
-# HackMD Image Loader v0.2.2
+# HackMD Image Loader v0.2.4
 
 Obsidian plugin for authenticated HackMD image caching and local fallback. Never modifies Markdown.
 
@@ -26,7 +26,7 @@ Automatic download can begin as soon as a missing image is detected, independent
 
 ## Installation and update
 
-Publish `main.js` and `manifest.json` in the plugin repository root and separately as Release Assets with tag `0.2.2`. Update through BRAT on each device, then enable HackMD Image Loader. Alternatively, place both files in `.obsidian/plugins/hackmd-image-loader/` and restart Obsidian.
+Publish `main.js` and `manifest.json` in the plugin repository root and separately as Release Assets with tag `0.2.4`. Update through BRAT on each device, then enable HackMD Image Loader. Alternatively, place both files in `.obsidian/plugins/hackmd-image-loader/` and restart Obsidian.
 
 ## Settings
 
@@ -46,7 +46,7 @@ Open Command Palette (`Ctrl+P` on Windows), search `HackMD Image Loader`:
 - `Show failed image report` — display URLs and error reasons in a selectable text area.
 - `Retry failed HackMD images (force retry)` — retry failures recorded in the current plugin session, regardless of auto-cache setting; skip existing files.
 
-A failed batch automatically opens the failed image report. The failure list is in memory and resets when the plugin restarts. Run a fresh batch to rebuild it. Automatic retry of a known failed URL is suppressed during the session; use manual retry after correcting settings.
+A failed batch automatically opens the failed image report. The failure list is in memory and resets when the plugin restarts. Run a fresh batch to rebuild it. After automatic retries are exhausted, further automatic attempts for that URL are suppressed during the session; use manual retry after correcting settings.
 
 ## Authenticated redirect handling (v0.2.2)
 
@@ -62,7 +62,7 @@ flowchart TD
     B -->|Error| H[Report failure]
 ```
 
-Desktop uses Node HTTPS with explicit redirect control, a five-redirect limit and an allowlist for HackMD and its observed S3 image host. Authorization is sent only to hackmd.io. Signed URL query parameters and tokens are not logged. Mobile uses standard Fetch for authenticated requests, which removes Authorization on cross-origin redirects; CORS may block the request. If mobile download fails, download on desktop and sync Attachments. Mobile local fallback remains enabled; public images use Obsidian requestUrl. No Node module is loaded on mobile.
+Desktop uses Node HTTPS with explicit redirect control, a five-redirect limit and an allowlist for HackMD and its observed S3 image host. Authorization is sent only to hackmd.io. Signed URL query parameters and tokens are not logged. Mobile uses standard Fetch for authenticated requests, which removes Authorization on cross-origin redirects; CORS may block the request. If mobile download fails, download on desktop and sync Attachments. Mobile local fallback remains enabled; public images use standard Fetch as well, without authorization, and may encounter CORS restrictions. No Node module is loaded on mobile.
 
 ## Diagnostics
 
@@ -82,3 +82,32 @@ Do not commit `.obsidian/plugins/hackmd-image-loader/data.json`: it contains the
 ## Validation and limitations
 
 JavaScript syntax checked and desktop redirect behavior tested with mocked HTTP responses. Actual HackMD authorization, Obsidian rendering, and desktop/mobile integration require real-environment testing. No API token is embedded in the distribution.
+
+## v0.2.3 folder handling
+
+Resolve existing attachment folders using the filesystem adapter, including case differences, and serialize folder creation. Report file/folder collisions separately. Never overwrite existing images or modify Markdown.
+
+## v0.2.4 Retry and rate limiting
+
+Defaults: 2 retries (3 total attempts), 35-second timeout per HTTP request, 3.2-second global interval between authenticated HackMD requests, and 6 concurrent image requests. All four settings are configurable; restart the plugin after changing concurrency. Network failures, timeouts, HTTP 408/425 and 5xx responses are retried with 1s then 2s backoff by default. Desktop storage retries reuse the signed URL; a storage 403 refreshes it through HackMD. HackMD 401 and HTTP 429 pause new requests; wait for the rate limit or correct the key before manually retrying. Already in-flight requests can finish. HackMD 403/404 and validation or filesystem errors do not automatically retry. Mobile Fetch follows redirects automatically and cannot independently retry the storage leg; CORS restrictions may persist.
+
+```mermaid
+flowchart TD
+    A[Missing local image] --> B[Bounded download queue]
+    B --> C[Global authenticated request interval]
+    C --> D[HackMD GET]
+    D --> E[S3 signed URL GET without token]
+    E --> F{Response valid?}
+    F -->|Yes| G[Save image without Markdown changes]
+    D -->|Transient error| H{Attempts remaining?}
+    E -->|Timeout or transient error| H
+    E -->|403| I[Refresh signed URL]
+    I --> H
+    H -->|Yes| J[Backoff]
+    J --> B
+    H -->|No| K[Failed image report]
+    D -->|401 or 429| L[Pause new requests]
+    E -->|429| L
+```
+
+Desktop uses Node HTTPS, not curl. No forced IPv4 setting or separate 10-second connect timeout is implemented. Mobile and actual HackMD integration still require real-device testing.
