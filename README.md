@@ -1,4 +1,4 @@
-# HackMD Image Loader v0.2.4
+# HackMD Image Loader v0.2.5
 
 Obsidian plugin for authenticated HackMD image caching and local fallback. Never modifies Markdown.
 
@@ -6,31 +6,33 @@ Obsidian plugin for authenticated HackMD image caching and local fallback. Never
 
 ```mermaid
 flowchart TD
-    A[Render HackMD image URL] --> B{Remote image works?}
-    B -->|Yes| C[Display remote image]
-    B -->|No| D{Local image exists?}
-    D -->|Yes| E[Display local image]
-    D -->|No| F{Auto cache enabled?}
-    C --> F2{Missing local image and cache enabled?}
-    F2 -->|Yes| G[Fetch with configured Bearer token]
-    F -->|Yes| G
-    G --> H{Valid image response?}
-    H -->|Yes| I[Save binary to Attachments]
-    I --> J[Use local image when remote fails]
-    H -->|No| K[Record failure and diagnostics]
-    K --> L[Manual retry]
-    L --> G
+    A[Render HackMD image URL] --> P{Loading priority}
+    P -->|Local First| B{Local image exists?}
+    B -->|Yes| C[Display local image immediately]
+    B -->|No| D[Allow remote image rendering]
+    P -->|Remote First| D
+    D --> E{Remote image fails?}
+    E -->|Yes| F{Local image exists?}
+    F -->|Yes| C
+    F -->|No| G{Auto cache enabled?}
+    E -->|No| G
+    G -->|Yes and local missing| H[Fetch with API key and retry]
+    H --> I[Validate and save to Attachments]
+    I --> J[Display local if Local First or remote failed]
+    H -->|Failure| K[Failed image report]
+    C -->|Local rendering fails| L[Try original remote image once]
 ```
 
-Automatic download can begin as soon as a missing image is detected, independently of remote rendering. Existing local images are never overwritten. The original URL in the Markdown remains unchanged.
+Local First is the default. Existing local images are displayed without waiting for a remote error. Missing images are automatically fetched if caching is enabled. Remote First preserves the previous behavior. A local rendering failure restores the original remote URL without looping or overwriting the local file. The original Markdown remains unchanged. The browser may initiate a remote request before the plugin intercepts the rendered image.
 
 ## Installation and update
 
-Publish `main.js` and `manifest.json` in the plugin repository root and separately as Release Assets with tag `0.2.4`. Update through BRAT on each device, then enable HackMD Image Loader. Alternatively, place both files in `.obsidian/plugins/hackmd-image-loader/` and restart Obsidian.
+Publish `main.js` and `manifest.json` in the plugin repository root and separately as Release Assets with tag `0.2.5`. Update through BRAT on each device, then enable HackMD Image Loader. Alternatively, place both files in `.obsidian/plugins/hackmd-image-loader/` and restart Obsidian.
 
 ## Settings
 
-- Local image folder: `Attachments` (or the actual Vault-relative folder, case-sensitive).
+- Local image folder: `Attachments` (new default; existing saved folder preferences are preserved).
+- Image Loading Priority: Local First (default) or Remote First. Changing the setting refreshes visible images.
 - Automatically cache HackMD images: ON for automatic fetching.
 - HackMD API Key: token only; sent as `Authorization: Bearer <token>` to HackMD image URLs.
 - Enable Debug Log: ON for detailed request and response metadata in the developer console.
@@ -111,3 +113,7 @@ flowchart TD
 ```
 
 Desktop uses Node HTTPS, not curl. No forced IPv4 setting or separate 10-second connect timeout is implemented. Mobile and actual HackMD integration still require real-device testing.
+
+## v0.2.5 Local First
+
+Added configurable loading priority and immediate local rendering after a successful automatic download in Local First mode. New installations use `Attachments`; existing users can change their saved folder in Settings. Existing files and Markdown are not modified. Local lookup still prefers the configured folder, then a unique matching filename anywhere in the Vault. Corrupt local files are not automatically replaced. Desktop/mobile rendering requires real-device verification.
