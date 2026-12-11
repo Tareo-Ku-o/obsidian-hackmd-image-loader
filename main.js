@@ -1,5 +1,37 @@
-const {Plugin, PluginSettingTab, Setting, Notice, Modal, TFile, requestUrl, normalizePath} = require('obsidian');
+const {Plugin, PluginSettingTab, Setting, Notice, Modal, TFile, requestUrl, normalizePath, Platform} = require('obsidian');
 const defaults = {folder:'attachments', cache:true, apiKey:'', debug:false};
+
+const MAX_BYTES=30*1024*1024;
+const REDIRECTS=new Set([301,302,303,307,308]);
+const S3_HOST='hackmd-prod-images.s3.ap-northeast-1.amazonaws.com';
+function header(res,name){return Object.entries(res.headers||{}).find(([k])=>k.toLowerCase()===name)?.[1]||'';}
+function safeHost(url){const u=new URL(url);return u.hostname;}
+function allowedRedirect(next){return next.protocol==='https:'&&!next.port&&!next.username&&!next.password&&((next.hostname==='hackmd.io'&&next.pathname.startsWith('/_uploads/'))||(next.hostname===S3_HOST&&next.pathname.startsWith('/uploads/')));}
+function desktopGet(url,headers){return new Promise((resolve,reject)=>{
+ const https=require('https');
+ const req=https.get(url,{headers},res=>{
+  const status=res.statusCode||0;
+  if(REDIRECTS.has(status)){res.destroy();resolve({status,headers:res.headers,arrayBuffer:new ArrayBuffer(0)});return;}
+  const chunks=[];let size=0;
+  res.on('data',chunk=>{size+=chunk.length;if(size>MAX_BYTES){res.destroy();reject(Error('Response exceeds 30 MiB'));return;}chunks.push(chunk);});
+  res.on('end',()=>{const b=Buffer.concat(chunks);resolve({status,headers:res.headers,arrayBuffer:b.buffer.slice(b.byteOffset,b.byteOffset+b.byteLength)});});
+  res.on('error',()=>reject(Error('Response interrupted')));
+  res.on('aborted',()=>reject(Error('Response interrupted')));
+ });
+ const timer=setTimeout(()=>req.destroy(Error('timeout')),30000);
+ req.on('close',()=>clearTimeout(timer));req.on('error',()=>reject(Error('HTTPS request failed or timed out')));
+});}
+async function mobileAuthenticatedGet(url,key){
+ // Web Fetch strips Authorization on cross-origin redirect. Never retry via requestUrl with a secret.
+ // HackMD or S3 CORS may prevent this route on mobile.
+ const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),30000);
+ try{const response=await fetch(url,{method:'GET',headers:{Authorization:'Bearer '+key},redirect:'follow',credentials:'omit',referrerPolicy:'no-referrer',signal:controller.signal});
+ const length=Number(response.headers.get('content-length')||0);if(length>MAX_BYTES)throw Error('Response exceeds 30 MiB');
+ let buffer;if(response.body&&response.body.getReader){const reader=response.body.getReader();const chunks=[];let size=0;try{while(true){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>MAX_BYTES){await reader.cancel();throw Error('Response exceeds 30 MiB');}chunks.push(value);}const bytes=new Uint8Array(size);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.byteLength;}buffer=bytes.buffer;}finally{reader.releaseLock();}}else{buffer=await response.arrayBuffer();}
+ return {status:response.status,headers:Object.fromEntries(response.headers.entries()),arrayBuffer:buffer};
+ }catch(e){if(e.message==='Response exceeds 30 MiB')throw e;throw Error('Mobile authenticated fetch failed (possible CORS or network restriction). Download on desktop and sync Attachments.');}finally{clearTimeout(timer);}
+}
+
 module.exports = class extends Plugin {
  async onload(){
   this.settings=Object.assign({},defaults,await this.loadData()); this.states=new WeakMap(); this.changed=new Set(); this.pending=new Map(); this.active=true; this.reported=new Set(); this.failures=new Map();
@@ -35,10 +67,28 @@ module.exports = class extends Plugin {
   this.changed.add(img);img.setAttribute('src',this.app.vault.getResourcePath(file));
  }
  async cache(url){const p=this.parse(url);if(!p)throw Error('Unsupported URL');if(this.local(p.name)){this.failures.delete(p.url);this.reported.delete(p.url);return 'existing';}if(this.pending.has(p.name))return this.pending.get(p.name);const task=this.download(p).then(r=>{this.failures.delete(p.url);this.reported.delete(p.url);return r;}).catch(e=>{this.report(p,e);throw e;});this.pending.set(p.name,task);try{return await task;}finally{this.pending.delete(p.name);}}
- async requestImage(p){if(!this.parse(p.url))throw Error('Unsupported URL');if(/\.svg$/i.test(p.name))throw Error('SVG download is unsupported');const headers={};const key=this.settings.apiKey.trim();if(key)headers.Authorization='Bearer '+key;this.log('GET',{url:p.url,authenticated:!!key});let res;try{res=await requestUrl({url:p.url,method:'GET',headers,throw:false});}catch{throw Error('Network request failed (no HTTP response available)');}const mime=Object.entries(res.headers||{}).find(([k])=>k.toLowerCase()==='content-type')?.[1]||'';const type=mime.split(';')[0].trim().toLowerCase();const bytes=new Uint8Array(res.arrayBuffer);this.log('Response',{url:p.url,status:res.status,contentType:type,bytes:bytes.length});const error=msg=>Object.assign(Error('HTTP '+res.status+' — '+msg),{status:res.status});if(res.status!==200)throw error(res.status===401||res.status===403?'Check API Key and image permission':'Request failed');if(!bytes.length||bytes.length>30*1024*1024)throw error('Empty image or exceeds 30 MiB');const ascii=(a,b)=>String.fromCharCode(...bytes.slice(a,b));const signature=bytes[0]===137&&ascii(1,4)==='PNG'||bytes[0]===255&&bytes[1]===216||ascii(0,3)==='GIF'||ascii(0,4)==='RIFF'&&ascii(8,12)==='WEBP'||ascii(0,2)==='BM'||ascii(4,8)==='ftyp'&&['avif','avis'].includes(ascii(8,12));if(!signature||!(/^(image\/(png|jpeg|gif|webp|avif|bmp|x-ms-bmp)|application\/octet-stream)$/.test(type)||!type))throw error('Unsupported image response (Content-Type: '+(type||'missing')+')');return res;}
+ async fetchResponse(p,key){
+  if(!Platform.isDesktopApp){if(key)return mobileAuthenticatedGet(p.url,key);try{return await requestUrl({url:p.url,method:'GET',throw:false});}catch{throw Error('Public image request failed');}}
+  let url=p.url;
+  for(let hop=0;hop<=5;hop++){
+   const host=safeHost(url);const auth=host==='hackmd.io'&&!!key;
+   const headers=auth?{Authorization:'Bearer '+key}:{};
+   this.log('GET',{host,hop,authenticated:auth});
+   const res=await desktopGet(url,headers);
+   this.log('HTTP',{host,hop,status:res.status});
+   if(!REDIRECTS.has(res.status))return res;
+   if(hop===5)throw Error('Too many HTTP redirects');
+   const location=header(res,'location');if(!location)throw Error('HTTP '+res.status+' — Missing Location header');
+   let next;try{next=new URL(location,url);}catch{throw Error('Invalid redirect URL');}
+   if(!allowedRedirect(next))throw Error('Redirect blocked: unexpected destination');
+   this.log('Redirect',{status:res.status,from:host,to:next.hostname,authenticatedNext:next.hostname==='hackmd.io'&&!!key});
+   url=next.href;
+  }
+ }
+ async requestImage(p){if(!this.parse(p.url))throw Error('Unsupported URL');if(/\.svg$/i.test(p.name))throw Error('SVG download is unsupported');const key=this.settings.apiKey.trim();const res=await this.fetchResponse(p,key);const mime=Object.entries(res.headers||{}).find(([k])=>k.toLowerCase()==='content-type')?.[1]||'';const type=mime.split(';')[0].trim().toLowerCase();const bytes=new Uint8Array(res.arrayBuffer);this.log('Response',{url:p.url,status:res.status,contentType:type,bytes:bytes.length});const error=msg=>Object.assign(Error('HTTP '+res.status+' — '+msg),{status:res.status});if(res.status!==200){const text=new TextDecoder().decode(bytes.slice(0,4096));const code=text.match(/<Code>([A-Za-z][A-Za-z0-9]{0,63})<\/Code>/)?.[1];const reason=res.status===401||res.status===403?'Check API Key, image permission or signed URL':'Request failed';throw error(reason+(code?' (S3: '+code+')':''));}if(!bytes.length||bytes.length>30*1024*1024)throw error('Empty image or exceeds 30 MiB');const ascii=(a,b)=>String.fromCharCode(...bytes.slice(a,b));const signature=bytes[0]===137&&ascii(1,4)==='PNG'||bytes[0]===255&&bytes[1]===216||ascii(0,3)==='GIF'||ascii(0,4)==='RIFF'&&ascii(8,12)==='WEBP'||ascii(0,2)==='BM'||ascii(4,8)==='ftyp'&&['avif','avis'].includes(ascii(8,12));if(!signature||!(/^(image\/(png|jpeg|gif|webp|avif|bmp|x-ms-bmp)|application\/octet-stream)$/.test(type)||!type))throw error('Unsupported image response (Content-Type: '+(type||'missing')+')');return res;}
  async download(p){const res=await this.requestImage(p);if(!this.active)throw Error('Plugin unloaded');const folder=normalizePath(this.settings.folder);let path='';for(const part of folder.split('/').filter(Boolean)){path=path?path+'/'+part:part;if(!this.app.vault.getAbstractFileByPath(path)){try{await this.app.vault.createFolder(path);}catch(e){if(!this.app.vault.getAbstractFileByPath(path))throw e;}}}const target=normalizePath(folder+'/'+p.name);if(this.app.vault.getAbstractFileByPath(target))return 'existing';await this.app.vault.createBinary(target,res.arrayBuffer);return 'downloaded';}
  async batch(current=false,retry=false){if(this.running){new Notice('HackMD download already running');return;}this.running=true;let ok=0,existing=0,failed=0;try{const urls=new Set();const activeFile=this.app.workspace.getActiveFile();if(current&&(!activeFile||activeFile.extension!=='md')){new Notice('Open a Markdown note first');return;}if(retry){for(const url of this.failures.keys())urls.add(url);}else{for(const f of current?[activeFile]:this.app.vault.getMarkdownFiles()){const md=await this.app.vault.cachedRead(f);for(const match of md.matchAll(/https:\/\/hackmd\.io\/_uploads\/[^\s)<>"'\]]+/g)){const p=this.parse(match[0]);if(p)urls.add(p.url);}}}if(!urls.size){new Notice('No HackMD images to fetch');return;}for(const url of urls){if(!this.active)break;try{this.reported.delete(url);if(await this.cache(url)==='downloaded')ok++;else existing++;}catch(e){failed++;this.report(this.parse(url),e);}}new Notice(`HackMD images: ${ok} downloaded, ${existing} existing, ${failed} failed`,10000);if(failed&&this.active)this.showReport();if(this.active){const root=this.app.workspace.containerEl;for(const img of root.querySelectorAll('img'))if(img.complete&&!img.naturalWidth)this.fail(img).catch(()=>{});}}catch(e){new Notice('HackMD image scan failed');}finally{this.running=false;}}
 
  onunload(){this.active=false;for(const img of this.changed){const p=this.states.get(img);if(p&&img.isConnected)img.setAttribute('src',p.url);}this.changed.clear();}
 };
-class Settings extends PluginSettingTab{constructor(app,plugin){super(app,plugin);this.plugin=plugin;}display(){const el=this.containerEl;el.empty();new Setting(el).setName('Local image folder').setDesc('Vault-relative path; preferred when duplicate filenames exist.').addText(t=>t.setValue(this.plugin.settings.folder).onChange(async v=>{v=v.trim();if(!v||v.split(/[\\/]/).some(p=>p==='..')||/^[\\/]|:/.test(v))return;this.plugin.settings.folder=normalizePath(v);await this.plugin.saveData(this.plugin.settings);}));new Setting(el).setName('Automatically cache HackMD images').setDesc('Downloads missing images, including after rendering fails. Uses API key if configured. Never changes Markdown.').addToggle(t=>t.setValue(this.plugin.settings.cache).onChange(async v=>{this.plugin.settings.cache=v;await this.plugin.saveData(this.plugin.settings);}));new Setting(el).setName('Enable Debug Log').setDesc('Log request URL, authentication enabled, HTTP status, content type and size. Never logs the API key.').addToggle(t=>t.setValue(this.plugin.settings.debug).onChange(async v=>{this.plugin.settings.debug=v;await this.plugin.saveData(this.plugin.settings);}));new Setting(el).setName('Test API Key').setDesc('Request a specified image without saving it.').addButton(b=>b.setButtonText('Test').onClick(()=>this.plugin.testPrompt()));new Setting(el).setName('HackMD API Key').setDesc('Bearer token only. Stored locally in plugin data.json as plaintext; do not sync or commit that file.').addText(t=>{t.inputEl.type='password';t.inputEl.autocomplete='off';t.setPlaceholder('Enter HackMD API token').setValue(this.plugin.settings.apiKey).onChange(async v=>{this.plugin.settings.apiKey=v.trim().replace(/^Bearer\s+/i,'');await this.plugin.saveData(this.plugin.settings);});});}}
+class Settings extends PluginSettingTab{constructor(app,plugin){super(app,plugin);this.plugin=plugin;}display(){const el=this.containerEl;el.empty();new Setting(el).setName('Local image folder').setDesc('Vault-relative path; preferred when duplicate filenames exist.').addText(t=>t.setValue(this.plugin.settings.folder).onChange(async v=>{v=v.trim();if(!v||v.split(/[\\/]/).some(p=>p==='..')||/^[\\/]|:/.test(v))return;this.plugin.settings.folder=normalizePath(v);await this.plugin.saveData(this.plugin.settings);}));new Setting(el).setName('Automatically cache HackMD images').setDesc('Downloads missing images, including after rendering fails. Uses API key if configured. Never changes Markdown.').addToggle(t=>t.setValue(this.plugin.settings.cache).onChange(async v=>{this.plugin.settings.cache=v;await this.plugin.saveData(this.plugin.settings);}));new Setting(el).setName('Enable Debug Log').setDesc('Log redirect hosts, authentication enabled, HTTP status, content type and size. Never logs API keys or signed redirect URLs.').addToggle(t=>t.setValue(this.plugin.settings.debug).onChange(async v=>{this.plugin.settings.debug=v;await this.plugin.saveData(this.plugin.settings);}));new Setting(el).setName('Test API Key').setDesc('Request a specified image without saving it.').addButton(b=>b.setButtonText('Test').onClick(()=>this.plugin.testPrompt()));new Setting(el).setName('HackMD API Key').setDesc('Bearer token only. Stored locally in plugin data.json as plaintext; do not sync or commit that file.').addText(t=>{t.inputEl.type='password';t.inputEl.autocomplete='off';t.setPlaceholder('Enter HackMD API token').setValue(this.plugin.settings.apiKey).onChange(async v=>{this.plugin.settings.apiKey=v.trim().replace(/^Bearer\s+/i,'');await this.plugin.saveData(this.plugin.settings);});});}}
